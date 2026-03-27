@@ -14,6 +14,11 @@
 #
 # Usage: ./pack4me [arguments passed through on sudo re-exec]
 #
+# Script flow: bash/RHEL checks → root (sudo) → prompts for ServerRoot and
+# output dir → walk httpd configs (includes + log directives) → classify
+# RHEL vs JBCS httpd → write MANIFEST + diagnostics → copy collected files
+# into a timestamped directory inside a tar.gz.
+#
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -39,7 +44,7 @@ HTTPD_ORIGIN_CLASS="UNKNOWN"
 HTTPD_ORIGIN_SUMMARY=""
 
 # ---------------------------------------------------------------------------
-# die — fatal error to stderr; also append to SCRIPT_LOG when it already exists.
+# die — fatal error to stderr; mirror into SCRIPT_LOG when it is already open.
 # ---------------------------------------------------------------------------
 die() {
   local msg="Error: $*"
@@ -66,12 +71,15 @@ slog_err() {
 # RHEL 7 ships Bash 4.2; we rely on [[ =~ ]], arrays, and process substitution.
 # ---------------------------------------------------------------------------
 require_bash_version() {
+  # Bash 5+ always satisfies 4.2+.
   if ((BASH_VERSINFO[0] > MIN_BASH_MAJOR)); then
     return 0
   fi
+  # Bash 3.x or older cannot run this script.
   if ((BASH_VERSINFO[0] < MIN_BASH_MAJOR)); then
     die "Bash ${MIN_BASH_MAJOR}.${MIN_BASH_MINOR}+ is required (this shell: ${BASH_VERSION}). Re-run with: /bin/bash ${SCRIPT_PATH}"
   fi
+  # Bash 4.0–4.1: reject if minor < 4.2.
   if ((BASH_VERSINFO[1] < MIN_BASH_MINOR)); then
     die "Bash ${MIN_BASH_MAJOR}.${MIN_BASH_MINOR}+ is required (this shell: ${BASH_VERSION}). Re-run with: /bin/bash ${SCRIPT_PATH}"
   fi
@@ -188,6 +196,7 @@ init_script_log() {
   local logf="$1"
   local old_mask
   old_mask="$(umask)"
+  # Restrictive umask while creating the log; restore afterward.
   umask 077
   SCRIPT_LOG="${logf}"
   : >"${SCRIPT_LOG}"
@@ -203,16 +212,20 @@ init_script_log() {
     echo "script_pid=$$"
     echo "---"
   } >>"${SCRIPT_LOG}"
+  # Session log may contain paths and errors; keep it owner-read/write only.
   chmod 0600 "${SCRIPT_LOG}" 2>/dev/null || true
   umask "${old_mask}"
 }
 
+# ---------------------------------------------------------------------------
+# Httpd config parsing — walk directives relative to SERVER_ROOT (set in main).
 # ---------------------------------------------------------------------------
 # strip_comment_trim — Apache treats # as comment; strip trailing comment and
 # whitespace so directives like: Include foo.conf # bar  still parse.
 # ---------------------------------------------------------------------------
 strip_comment_trim() {
   local s="$1"
+  # Drop Apache shell-style comment (# …); then trim leading/trailing whitespace.
   s="${s%%#*}"
   s="${s#"${s%%[![:space:]]*}"}"
   s="${s%"${s##*[![:space:]]}"}"
@@ -247,6 +260,7 @@ expand_include_pattern() {
   fi
 
   shopt -s nullglob
+  # Unquoted glob expands to zero words when nothing matches (nullglob).
   local matches=( $full )
   shopt -u nullglob
 
@@ -267,6 +281,7 @@ normalize_log_path() {
   raw="$(strip_comment_trim "$raw")"
   [[ -n "$raw" ]] || return 0
 
+  # Not a regular file target — skip archiving these targets.
   if [[ "$raw" == \|* ]]; then
     return 0
   fi
@@ -307,6 +322,7 @@ first_arg_from_directive() {
   fi
 
   line="${line#"${line%%[![:space:]]*}"}"
+  # First argument only; respect one pair of double or single quotes.
   if [[ "$line" == \"* ]]; then
     line="${line#\"}"
     printf '%s' "${line%%\"*}"
@@ -319,7 +335,7 @@ first_arg_from_directive() {
 }
 
 # ---------------------------------------------------------------------------
-# add_log_path — dedupe log file paths in a temp file (grep -Fxq).
+# add_log_path — append a log path if not already listed (grep -Fxq).
 # ---------------------------------------------------------------------------
 add_log_path() {
   local lp="$1"
@@ -335,6 +351,7 @@ add_log_path() {
 process_config_file() {
   local cfg="$1"
   [[ -f "$cfg" ]] || return 0
+  # Avoid infinite loops on circular includes.
   if grep -Fxq "$cfg" "$collector_seen_configs" 2>/dev/null; then
     return 0
   fi
@@ -345,6 +362,7 @@ process_config_file() {
     [[ -z "${line//[[:space:]]/}" ]] && continue
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
 
+    # Include / IncludeOptional: expand globs and enqueue each file for parsing.
     if [[ "$line" =~ ^[[:space:]]*[Ii]nclude(Optional)?[[:space:]] ]]; then
       first="$(first_arg_from_directive "$line" || true)"
       [[ -n "$first" ]] || continue
@@ -356,6 +374,7 @@ process_config_file() {
       continue
     fi
 
+    # File-backed log targets only (normalize_log_path drops syslog, pipes, etc.).
     if [[ "$line" =~ ^[[:space:]]*[Ee]rror[Ll]og[[:space:]] ]]; then
       first="$(first_arg_from_directive "$line" || true)"
       [[ -n "$first" ]] || continue
@@ -366,6 +385,7 @@ process_config_file() {
       continue
     fi
 
+    # CustomLog / TransferLog: first argument is the file target (when not syslog/pipe).
     if [[ "$line" =~ ^[[:space:]]*[Cc]ustom[Ll]og[[:space:]] ]]; then
       first="$(first_arg_from_directive "$line" || true)"
       [[ -n "$first" ]] || continue
@@ -389,12 +409,15 @@ process_config_file() {
 }
 
 # ---------------------------------------------------------------------------
+# Bundle diagnostics — text files embedded next to MANIFEST in the archive.
+# ---------------------------------------------------------------------------
 # write_httpd_ps_out — process list for troubleshooting (pipefail-safe).
 # ---------------------------------------------------------------------------
 write_httpd_ps_out() {
   local out="$1"
   {
     echo "=== ps httpd-related (user pid ppid cpu% mem% elapsed cmd) ==="
+    # [h]ttpd matches "httpd" lines but not the grep process itself (stable with set -o pipefail).
     if ps -eo user:12,pid,ppid,pcpu,pmem,etime,cmd -ww 2>/dev/null | grep -E '[h]ttpd'; then
       :
     else
@@ -435,14 +458,40 @@ write_rpm_out() {
 }
 
 # ---------------------------------------------------------------------------
+# running_httpd_exe_paths — unique absolute paths of running httpd
+# binaries from /proc/PID/exe (Linux). JBCS ZIP extracts may live under any
+# directory; the path seen here matches the process image in use.
+# ---------------------------------------------------------------------------
+running_httpd_exe_paths() {
+  local pid_dir pid exe_raw exe
+  for pid_dir in /proc/[0-9]*; do
+    [[ -d "${pid_dir}" ]] || continue
+    pid="${pid_dir#/proc/}"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    [[ -r "${pid_dir}/exe" ]] || continue
+    exe_raw="$(readlink "${pid_dir}/exe" 2>/dev/null)" || continue
+    [[ -n "${exe_raw}" ]] || continue
+    # After upgrade/replace, kernel may append " (deleted)" to the link target.
+    exe="${exe_raw% (deleted)}"
+    [[ -n "${exe}" ]] || continue
+    [[ "${exe}" == */httpd ]] || continue
+    [[ -x "${exe}" ]] || continue
+    printf '%s\n' "${exe}"
+  done | sort -u
+}
+
+# ---------------------------------------------------------------------------
 # classify_httpd_origin — heuristic: distinguish stock RHEL httpd vs
 # Red Hat JBoss Core Services (JBCS) httpd. JBCS often installs under
 # /opt/rh/jbcs-httpd* and/or ships RPMs with jbcs/jboss in the name.
+# ZIP-extracted JBCS commonly uses /opt/jbcs-httpd*-*/httpd/...; running
+# binaries are detected via /proc (see running_httpd_exe_paths).
 # Sets global HTTPD_ORIGIN_CLASS for MANIFEST.
 # ---------------------------------------------------------------------------
 classify_httpd_origin() {
   local jbcs_rpms="" has_jbcs_path=0 has_jbcs_rpm=0 has_rhel_httpd=0 summary_line=""
   local httpd_bin="" rpm_from_bin="" qi=""
+  local has_jbcs_proc=0 has_usr_httpd_proc=0 jbcs_ind=0 stock_ind=0 xp=""
 
   jbcs_rpms="$(rpm -qa 2>/dev/null | grep -iE 'jbcs|jbcs-httpd|jboss.*httpd' || true)"
   [[ -n "${jbcs_rpms}" ]] && has_jbcs_rpm=1
@@ -451,11 +500,30 @@ classify_httpd_origin() {
   if compgen -G '/opt/rh/jbcs-httpd*' >/dev/null 2>&1; then
     has_jbcs_path=1
   fi
+  # ZIP-extracted JBCS default layout (customers may use another prefix).
+  if compgen -G '/opt/jbcs-httpd*' >/dev/null 2>&1; then
+    has_jbcs_path=1
+  fi
   # Customer may point ServerRoot at the JBCS layout even if globs differ.
   if [[ -n "${SERVER_ROOT:-}" && "${SERVER_ROOT}" == /opt/rh/jbcs-httpd* ]]; then
     has_jbcs_path=1
   fi
+  if [[ -n "${SERVER_ROOT:-}" && "${SERVER_ROOT}" == /opt/jbcs-httpd* ]]; then
+    has_jbcs_path=1
+  fi
 
+  # Running binaries trump filesystem layout when customers use non-default paths.
+  while IFS= read -r xp; do
+    [[ -n "${xp}" ]] || continue
+    if [[ "${xp}" == *jbcs-httpd* || "${xp}" == /opt/rh/jbcs-httpd* ]]; then
+      has_jbcs_proc=1
+    fi
+    if [[ "${xp}" == /usr/* && "${xp}" != *jbcs-httpd* ]]; then
+      has_usr_httpd_proc=1
+    fi
+  done < <(running_httpd_exe_paths)
+
+  # PATH may point at stock or JBCS wrapper; rpm -qf labels the default httpd in PATH.
   if command -v httpd >/dev/null 2>&1; then
     httpd_bin="$(command -v httpd)"
     rpm_from_bin="$(rpm -qf "${httpd_bin}" 2>/dev/null || true)"
@@ -472,18 +540,29 @@ classify_httpd_origin() {
     fi
   fi
 
-  if ((has_jbcs_rpm || has_jbcs_path)) && ((has_rhel_httpd)); then
+  # Collapse signals into two axes: "JBCS-like" vs "stock RHEL-like".
+  jbcs_ind=0
+  stock_ind=0
+  if ((has_jbcs_rpm || has_jbcs_path || has_jbcs_proc)); then
+    jbcs_ind=1
+  fi
+  if ((has_rhel_httpd || has_usr_httpd_proc)); then
+    stock_ind=1
+  fi
+
+  # Both present → caller must confirm which httpd instance is relevant.
+  if ((jbcs_ind && stock_ind)); then
     HTTPD_ORIGIN_CLASS="MIXED_OR_UNKNOWN"
-    summary_line="JBCS indicators present (jbcs path or RPMs matching jbcs/jboss) AND stock 'httpd' package is installed; verify which instance customers use."
-  elif ((has_jbcs_rpm || has_jbcs_path)); then
+    summary_line="JBCS indicators (RPMs, /opt/rh or /opt/jbcs-httpd* layout, or running binary path under jbcs) AND stock httpd (RPM and/or running process under /usr) present; verify which instance is in use."
+  elif ((jbcs_ind)); then
     HTTPD_ORIGIN_CLASS="JBCS"
-    summary_line="JBCS (JBoss Core Services) httpd indicators: jbcs RPMs and/or /opt/rh/jbcs-httpd* layout or jbcs-related httpd binary package."
-  elif ((has_rhel_httpd)); then
+    summary_line="JBCS (JBoss Core Services) httpd indicators: jbcs RPMs, jbcs directory layout (/opt/rh/jbcs-httpd*, /opt/jbcs-httpd*), and/or running httpd binary path containing jbcs-httpd."
+  elif ((stock_ind)); then
     HTTPD_ORIGIN_CLASS="RHEL_REPOSITORIES"
-    summary_line="Default classification: httpd RPM present without JBCS-specific paths/packages on this host."
+    summary_line="Default classification: stock httpd RPM installed and/or running process under /usr without JBCS indicators."
   else
     HTTPD_ORIGIN_CLASS="UNKNOWN"
-    summary_line="Could not classify: httpd RPM not installed or non-standard layout; see raw evidence in this file."
+    summary_line="Could not classify: see running httpd paths from /proc, RPMs, and directory layout in this file."
   fi
 
   HTTPD_ORIGIN_SUMMARY="${summary_line}"
@@ -496,6 +575,10 @@ classify_httpd_origin() {
 write_httpd_origin_out() {
   local out="$1"
   local server_root="$2"
+  local running_httpd_list hbin
+
+  # Snapshot once so listing and -v loops stay consistent.
+  running_httpd_list="$(running_httpd_exe_paths || true)"
 
   {
     echo "=== httpd origin (heuristic) ==="
@@ -505,7 +588,27 @@ write_httpd_origin_out() {
     echo "=== ServerRoot (user-supplied / default) ==="
     echo "${server_root}"
     echo ""
-    echo "=== command -v httpd ==="
+    echo "=== Running httpd binaries (from /proc/PID/exe) ==="
+    if [[ -n "${running_httpd_list}" ]]; then
+      printf '%s\n' "${running_httpd_list}"
+    else
+      echo "(no running httpd process with a readable, executable /proc/PID/exe)"
+    fi
+    echo ""
+    # Version strings match the binaries actually running (RHEL vs JBCS install paths).
+    echo "=== httpd -v (per distinct running binary above) ==="
+    if [[ -n "${running_httpd_list}" ]]; then
+      while IFS= read -r hbin || [[ -n "${hbin}" ]]; do
+        [[ -n "${hbin}" ]] || continue
+        echo "--- ${hbin} -v ---"
+        "${hbin}" -v 2>&1 || true
+        echo ""
+      done < <(printf '%s\n' "${running_httpd_list}")
+    else
+      echo "(skipped — no running binaries to query)"
+    fi
+    echo ""
+    echo "=== command -v httpd (PATH; may differ from running process) ==="
     command -v httpd 2>/dev/null || echo "(httpd not in PATH)"
     echo ""
     echo "=== rpm -qf \$(command -v httpd) (if any) ==="
@@ -528,7 +631,10 @@ write_httpd_origin_out() {
     echo "=== /opt/rh/jbcs-httpd* (if present) ==="
     ls -la /opt/rh/jbcs-httpd* 2>/dev/null || echo "(no jbcs-httpd directories under /opt/rh)"
     echo ""
-    echo "=== dnf repoquery -i httpd (if dnf available) ==="
+    echo "=== /opt/jbcs-httpd* (ZIP-extracted JBCS default layout, if present) ==="
+    ls -la /opt/jbcs-httpd* 2>/dev/null || echo "(no /opt/jbcs-httpd* directories; extract path may differ — see running binaries above)"
+    echo ""
+    echo "=== dnf repoquery -i httpd (RPM named 'httpd' only; not the JBCS binary in use) ==="
     if command -v dnf >/dev/null 2>&1; then
       dnf repoquery -i httpd 2>&1 || true
     else
@@ -549,6 +655,7 @@ write_permissions_out() {
     echo ""
   } >>"${out}"
   local p
+  # MISSING lines document paths referenced in config but absent on disk.
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     if [[ -e "$p" ]]; then
@@ -560,7 +667,7 @@ write_permissions_out() {
 }
 
 # ---------------------------------------------------------------------------
-# main
+# main — interactive collection, staging directory, and tar.gz creation.
 # ---------------------------------------------------------------------------
 main() {
   # 1) Interpreter capabilities (no root required).
@@ -574,6 +681,7 @@ main() {
 
   # --- from here down we assume EUID 0 ---
 
+  # --- ServerRoot and entry config (defines relative Include / log paths) ---
   read -r -e -p "ServerRoot path [${DEFAULT_SERVER_ROOT}]: " input_root
   SERVER_ROOT="${input_root:-$DEFAULT_SERVER_ROOT}"
   SERVER_ROOT="${SERVER_ROOT%/}"
@@ -588,6 +696,7 @@ main() {
     [[ -f "$main_conf" ]] || die "Main config file not found: $main_conf"
   fi
 
+  # --- Output location, run id (hostname + timestamp), and session log ---
   read -r -e -p "Output directory for the archive and pack4me session log [${DEFAULT_OUTPUT_DIR}]: " input_out
   local out_dir="${input_out:-$DEFAULT_OUTPUT_DIR}"
   out_dir="${out_dir%/}"
@@ -608,6 +717,7 @@ main() {
   slog "Main config: ${main_conf}"
   slog "Output directory: ${out_dir}"
 
+  # Temp files: seen configs, log paths, unified file list, MANIFEST body, chmod audit list.
   collector_seen_configs="$(mktemp)"
   collector_log_paths="$(mktemp)"
   manifest="$(mktemp)"
@@ -615,6 +725,7 @@ main() {
   paths_for_perms="$(mktemp)"
   trap 'rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
 
+  # Breadth-first walk: each Include expands to more configs; each file is parsed once.
   local queue=()
   queue+=("$main_conf")
 
@@ -628,6 +739,7 @@ main() {
   # Classify httpd provenance (RHEL RPM vs JBCS) for MANIFEST and httpd-origin.out.
   classify_httpd_origin
 
+  # MANIFEST.txt: metadata lines first, then sorted config list and log path list.
   {
     echo "pack4me_version=3"
     echo "timestamp=${ts}"
@@ -647,6 +759,7 @@ main() {
     sort -u "$collector_log_paths"
   } >"$manifest"
 
+  # Build the list of files to copy: readable configs, then readable logs (deduped).
   : >"$tmp_list"
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
@@ -668,44 +781,50 @@ main() {
 
   sort -u "$tmp_list" -o "$tmp_list"
 
+  # Every config and log path we touched gets an ls -lZd line in permissions.out.
   {
     sort -u "$collector_seen_configs"
     sort -u "$collector_log_paths"
   } | sort -u >"$paths_for_perms"
 
-  local archive_name archive_path
+  # Archive and top-level directory inside the tarball share the same stem (host + time).
+  local archive_name archive_path bundle_dir_name
   archive_name="pack4me-${host_part}-${ts}.tar.gz"
   archive_path="${out_dir}/${archive_name}"
+  bundle_dir_name="${archive_name%.tar.gz}"
 
+  # Staging lives under /tmp (or TMPDIR); trap removes it after tar succeeds.
   local staging
   staging="$(mktemp -d)"
   trap 'rm -rf "${staging}"; rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
 
-  mkdir -p "${staging}/bundle"
+  mkdir -p "${staging}/${bundle_dir_name}"
 
   slog "Writing diagnostics: httpd.ps.out, rpm.out, permissions.out, httpd-origin.out"
-  write_httpd_origin_out "${staging}/bundle/httpd-origin.out" "${SERVER_ROOT}"
-  write_httpd_ps_out "${staging}/bundle/httpd.ps.out"
-  write_rpm_out "${staging}/bundle/rpm.out"
-  write_permissions_out "${staging}/bundle/permissions.out" "$paths_for_perms"
+  write_httpd_origin_out "${staging}/${bundle_dir_name}/httpd-origin.out" "${SERVER_ROOT}"
+  write_httpd_ps_out "${staging}/${bundle_dir_name}/httpd.ps.out"
+  write_rpm_out "${staging}/${bundle_dir_name}/rpm.out"
+  write_permissions_out "${staging}/${bundle_dir_name}/permissions.out" "$paths_for_perms"
 
-  cp "$manifest" "${staging}/bundle/MANIFEST.txt"
+  cp "$manifest" "${staging}/${bundle_dir_name}/MANIFEST.txt"
 
   slog ""
   slog "Creating archive: $archive_path"
 
+  # Preserve absolute paths as files/… inside the bundle (leading / stripped).
   local dest_file dest_dir
   while IFS= read -r f; do
     [[ -f "$f" ]] || continue
-    dest_file="${staging}/bundle/files/${f#/}"
+    dest_file="${staging}/${bundle_dir_name}/files/${f#/}"
     dest_dir="$(dirname "$dest_file")"
     mkdir -p "$dest_dir"
     cp -p "$f" "$dest_file"
   done <"$tmp_list"
 
-  slog "Snapshotting session log into bundle, then creating: $archive_path"
-  cp "${SCRIPT_LOG}" "${staging}/bundle/pack4me.log"
-  tar czf "$archive_path" -C "$staging" bundle
+  slog "Snapshotting session log into ${bundle_dir_name}/, then creating: $archive_path"
+  cp "${SCRIPT_LOG}" "${staging}/${bundle_dir_name}/pack4me.log"
+  # One top-level directory in the tarball so repeated extractions do not collide.
+  tar czf "$archive_path" -C "$staging" "$bundle_dir_name"
 
   rm -rf "$staging"
   trap 'rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
@@ -714,7 +833,7 @@ main() {
   slog "Archive: $archive_path"
   slog "Full session log on this system (lines after tar also appear here only): $SCRIPT_LOG"
   slog "Send the archive and, if needed, the latest session log file to support."
-  slog "Archive contents: MANIFEST.txt, pack4me.log, httpd.ps.out, rpm.out, permissions.out, httpd-origin.out, files/"
+  slog "Archive contents (${bundle_dir_name}/): MANIFEST.txt, pack4me.log, httpd.ps.out, rpm.out, permissions.out, httpd-origin.out, files/"
 }
 
 main "$@"
