@@ -1,0 +1,720 @@
+#!/usr/bin/env bash
+#
+# pack4me — RHEL httpd support bundle collector
+#
+# Collects Apache httpd configuration snippets, log paths referenced in config,
+# and diagnostic outputs into a single tar.gz for support on Red Hat Enterprise
+# Linux. The script walks Include / IncludeOptional from the main config and
+# gathers ErrorLog, CustomLog, and TransferLog file targets.
+#
+# Requirements:
+#   - RHEL (ID=rhel in /etc/os-release)
+#   - Bash 4.2+
+#   - Must run as root, or re-launch via sudo (prompts for password if needed)
+#
+# Usage: ./pack4me [arguments passed through on sudo re-exec]
+#
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Global defaults (RHEL httpd layout: ServerRoot is usually /etc/httpd)
+# ---------------------------------------------------------------------------
+readonly DEFAULT_SERVER_ROOT="/etc/httpd"
+readonly DEFAULT_OUTPUT_DIR="/tmp"
+readonly MIN_BASH_MAJOR=4
+readonly MIN_BASH_MINOR=2
+
+# Absolute path to this script (used for sudo re-exec so the same file is run).
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+
+# Session log path (set once the output directory is known).
+SCRIPT_LOG=""
+
+# Populated after successful RHEL detection (used in MANIFEST and log header).
+RHEL_PRETTY_NAME=""
+RHEL_VERSION_ID=""
+
+# Set by classify_httpd_origin() — written to MANIFEST and httpd-origin.out.
+HTTPD_ORIGIN_CLASS="UNKNOWN"
+HTTPD_ORIGIN_SUMMARY=""
+
+# ---------------------------------------------------------------------------
+# die — fatal error to stderr; also append to SCRIPT_LOG when it already exists.
+# ---------------------------------------------------------------------------
+die() {
+  local msg="Error: $*"
+  echo "$msg" >&2
+  if [[ -n "${SCRIPT_LOG}" && -w "${SCRIPT_LOG}" ]]; then
+    printf '%s\n' "$msg" >>"${SCRIPT_LOG}" 2>/dev/null || true
+  fi
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# slog / slog_err — user-visible messages mirrored into the session log file.
+# ---------------------------------------------------------------------------
+slog() {
+  printf '%s\n' "$*" | tee -a "${SCRIPT_LOG}"
+}
+
+slog_err() {
+  printf '%s\n' "$*" | tee -a "${SCRIPT_LOG}" >&2
+}
+
+# ---------------------------------------------------------------------------
+# require_bash_version
+# RHEL 7 ships Bash 4.2; we rely on [[ =~ ]], arrays, and process substitution.
+# ---------------------------------------------------------------------------
+require_bash_version() {
+  if ((BASH_VERSINFO[0] > MIN_BASH_MAJOR)); then
+    return 0
+  fi
+  if ((BASH_VERSINFO[0] < MIN_BASH_MAJOR)); then
+    die "Bash ${MIN_BASH_MAJOR}.${MIN_BASH_MINOR}+ is required (this shell: ${BASH_VERSION}). Re-run with: /bin/bash ${SCRIPT_PATH}"
+  fi
+  if ((BASH_VERSINFO[1] < MIN_BASH_MINOR)); then
+    die "Bash ${MIN_BASH_MAJOR}.${MIN_BASH_MINOR}+ is required (this shell: ${BASH_VERSION}). Re-run with: /bin/bash ${SCRIPT_PATH}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# report_unsupported_os_and_exit
+# If the host is not RHEL, record everything support needs to know about the
+# OS, print it, write the same content to a temp file, then exit non-zero.
+# This runs BEFORE sudo so we never prompt for a password on the wrong OS.
+# ---------------------------------------------------------------------------
+report_unsupported_os_and_exit() {
+  local reason="$1"
+  local logf
+  logf="$(mktemp /tmp/pack4me-unsupported-os.XXXXXX.log)"
+
+  {
+    echo "pack4me: unsupported operating system"
+    echo "reason=${reason}"
+    echo "timestamp=$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || date)"
+    echo "hostname=$(hostname 2>/dev/null || echo unknown)"
+    echo ""
+    echo "=== /etc/os-release ==="
+    if [[ -r /etc/os-release ]]; then
+      cat /etc/os-release
+    else
+      echo "(not readable or missing)"
+    fi
+    echo ""
+    echo "=== /etc/redhat-release ==="
+    if [[ -r /etc/redhat-release ]]; then
+      cat /etc/redhat-release
+    else
+      echo "(not readable or missing)"
+    fi
+    echo ""
+    echo "=== uname -a ==="
+    uname -a 2>/dev/null || echo "(uname failed)"
+  } | tee "${logf}" >&2
+
+  echo >&2 ""
+  echo >&2 "pack4me only runs on Red Hat Enterprise Linux (ID=rhel in /etc/os-release)."
+  echo >&2 "OS details were printed above and saved to: ${logf}"
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# require_rhel_and_record
+# Strict RHEL check: must have redhat-release and os-release ID exactly rhel.
+# On success, fills RHEL_PRETTY_NAME and RHEL_VERSION_ID for the bundle.
+# ---------------------------------------------------------------------------
+require_rhel_and_record() {
+  [[ -f /etc/redhat-release ]] ||
+    report_unsupported_os_and_exit "Missing /etc/redhat-release (not a Red Hat–family layout?)"
+
+  [[ -r /etc/os-release ]] ||
+    report_unsupported_os_and_exit "Cannot read /etc/os-release"
+
+  # shellcheck source=/dev/null
+  . /etc/os-release
+
+  [[ "${ID:-}" == "rhel" ]] ||
+    report_unsupported_os_and_exit "ID is not 'rhel' (detected ID='${ID:-unknown}')"
+
+  RHEL_PRETTY_NAME="${PRETTY_NAME:-unknown}"
+  RHEL_VERSION_ID="${VERSION_ID:-unknown}"
+}
+
+# ---------------------------------------------------------------------------
+# require_root_or_sudo_reexec
+# Many httpd log files and some config trees are only readable by root or the
+# apache user; rpm/dnf queries for package provenance also behave best as root.
+#
+# If EUID is 0, return immediately.
+# If the user has passwordless sudo, re-exec this script under sudo.
+# Otherwise run `sudo -v` to prompt for a password; on success, re-exec.
+# If sudo is unavailable or the user is not in sudoers, print a clear error.
+#
+# Note: `exec` replaces the current process; "$@" is preserved for the child.
+# ---------------------------------------------------------------------------
+require_root_or_sudo_reexec() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    return 0
+  fi
+
+  local resolved
+  resolved="$(readlink -f "${SCRIPT_PATH}" 2>/dev/null || realpath "${SCRIPT_PATH}" 2>/dev/null || echo "${SCRIPT_PATH}")"
+
+  echo "pack4me must run as root to read httpd logs, protected configs," >&2
+  echo "RPM metadata, and SELinux contexts reliably." >&2
+  echo "If your account may use sudo, you will be prompted for your password." >&2
+  echo "" >&2
+
+  # Passwordless sudo: refresh and re-exec without an interactive prompt.
+  if sudo -n true 2>/dev/null; then
+    exec sudo -E /bin/bash "${resolved}" "$@"
+  fi
+
+  # Interactive: validate credentials (prompts once), then re-exec as root.
+  if sudo -v; then
+    exec sudo -E /bin/bash "${resolved}" "$@"
+  fi
+
+  echo "Error: Could not run as root and sudo did not succeed." >&2
+  echo "Run as root, e.g.: sudo ${resolved}" >&2
+  echo "Or log in as root (su -) and execute the script from there." >&2
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# init_script_log — create the session log with a fixed header (mode 0600).
+# ---------------------------------------------------------------------------
+init_script_log() {
+  local logf="$1"
+  local old_mask
+  old_mask="$(umask)"
+  umask 077
+  SCRIPT_LOG="${logf}"
+  : >"${SCRIPT_LOG}"
+  {
+    echo "pack4me session log"
+    echo "started=$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || date)"
+    echo "hostname=$(hostname 2>/dev/null || echo unknown)"
+    echo "euid=$(id -u) user=$(id -un)"
+    echo "rhel_pretty_name=${RHEL_PRETTY_NAME}"
+    echo "rhel_version_id=${RHEL_VERSION_ID}"
+    echo "bash_version=${BASH_VERSION}"
+    echo "script_path=${SCRIPT_PATH}"
+    echo "script_pid=$$"
+    echo "---"
+  } >>"${SCRIPT_LOG}"
+  chmod 0600 "${SCRIPT_LOG}" 2>/dev/null || true
+  umask "${old_mask}"
+}
+
+# ---------------------------------------------------------------------------
+# strip_comment_trim — Apache treats # as comment; strip trailing comment and
+# whitespace so directives like: Include foo.conf # bar  still parse.
+# ---------------------------------------------------------------------------
+strip_comment_trim() {
+  local s="$1"
+  s="${s%%#*}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# ---------------------------------------------------------------------------
+# resolve_to_abs — paths in httpd are relative to ServerRoot unless absolute.
+# ---------------------------------------------------------------------------
+resolve_to_abs() {
+  local p="$1"
+  if [[ "$p" == /* ]]; then
+    printf '%s' "$p"
+  else
+    printf '%s' "${SERVER_ROOT%/}/$p"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# expand_include_pattern — Apache Include allows shell-like globs; we expand
+# with nullglob so missing optional includes yield no lines (like IncludeOptional).
+# Only regular files are emitted (not directories).
+# ---------------------------------------------------------------------------
+expand_include_pattern() {
+  local pattern="$1"
+  local full
+
+  if [[ "$pattern" == /* ]]; then
+    full="$pattern"
+  else
+    full="${SERVER_ROOT%/}/$pattern"
+  fi
+
+  shopt -s nullglob
+  local matches=( $full )
+  shopt -u nullglob
+
+  local f
+  for f in "${matches[@]}"; do
+    if [[ -f "$f" ]]; then
+      printf '%s\n' "$f"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# normalize_log_path — map directive argument to an absolute log file path,
+# skipping syslog, pipes, stderr/stdout, and device nodes we should not archive.
+# ---------------------------------------------------------------------------
+normalize_log_path() {
+  local raw="$1"
+  raw="$(strip_comment_trim "$raw")"
+  [[ -n "$raw" ]] || return 0
+
+  if [[ "$raw" == \|* ]]; then
+    return 0
+  fi
+  if [[ "$raw" == syslog:* ]]; then
+    return 0
+  fi
+  case "$raw" in
+    [Ss][Tt][Dd][Ee][Rr][Rr] | [Ss][Tt][Dd][Oo][Uu][Tt]) return 0 ;;
+  esac
+  if [[ "$raw" == /dev/* ]]; then
+    return 0
+  fi
+
+  local abs
+  abs="$(resolve_to_abs "$raw")"
+  printf '%s\n' "$abs"
+}
+
+# ---------------------------------------------------------------------------
+# first_arg_from_directive — extract first argument; supports double/single
+# quotes. IncludeOptional must be parsed before Include (regex order in caller).
+# ---------------------------------------------------------------------------
+first_arg_from_directive() {
+  local line="$1"
+  line="$(strip_comment_trim "$line")"
+  if [[ "$line" =~ ^[Ii]nclude[Oo]ptional[[:space:]]+(.*)$ ]]; then
+    line="${BASH_REMATCH[1]}"
+  elif [[ "$line" =~ ^[Ii]nclude[[:space:]]+(.*)$ ]]; then
+    line="${BASH_REMATCH[1]}"
+  elif [[ "$line" =~ ^[Ee]rror[Ll]og[[:space:]]+(.*)$ ]]; then
+    line="${BASH_REMATCH[1]}"
+  elif [[ "$line" =~ ^[Cc]ustom[Ll]og[[:space:]]+(.*)$ ]]; then
+    line="${BASH_REMATCH[1]}"
+  elif [[ "$line" =~ ^[Tt]ransfer[Ll]og[[:space:]]+(.*)$ ]]; then
+    line="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+
+  line="${line#"${line%%[![:space:]]*}"}"
+  if [[ "$line" == \"* ]]; then
+    line="${line#\"}"
+    printf '%s' "${line%%\"*}"
+  elif [[ "$line" == \'* ]]; then
+    line="${line#\'}"
+    printf '%s' "${line%%\'*}"
+  else
+    printf '%s' "${line%%[[:space:]]*}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# add_log_path — dedupe log file paths in a temp file (grep -Fxq).
+# ---------------------------------------------------------------------------
+add_log_path() {
+  local lp="$1"
+  grep -Fxq "$lp" "$collector_log_paths" 2>/dev/null && return 0
+  printf '%s\n' "$lp" >>"$collector_log_paths"
+}
+
+# ---------------------------------------------------------------------------
+# process_config_file — BFS over configs: record file, expand includes, collect
+# log directives. queue+= runs in a child function but updates main's local
+# queue in Bash (local variable visible to callees from the defining function).
+# ---------------------------------------------------------------------------
+process_config_file() {
+  local cfg="$1"
+  [[ -f "$cfg" ]] || return 0
+  if grep -Fxq "$cfg" "$collector_seen_configs" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$cfg" >>"$collector_seen_configs"
+
+  local line first
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+    if [[ "$line" =~ ^[[:space:]]*[Ii]nclude(Optional)?[[:space:]] ]]; then
+      first="$(first_arg_from_directive "$line" || true)"
+      [[ -n "$first" ]] || continue
+      local exp
+      while IFS= read -r exp; do
+        [[ -n "$exp" ]] || continue
+        queue+=("$exp")
+      done < <(expand_include_pattern "$first")
+      continue
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*[Ee]rror[Ll]og[[:space:]] ]]; then
+      first="$(first_arg_from_directive "$line" || true)"
+      [[ -n "$first" ]] || continue
+      local lp
+      lp="$(normalize_log_path "$first" || true)"
+      [[ -n "$lp" ]] || continue
+      add_log_path "$lp"
+      continue
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*[Cc]ustom[Ll]og[[:space:]] ]]; then
+      first="$(first_arg_from_directive "$line" || true)"
+      [[ -n "$first" ]] || continue
+      local lp
+      lp="$(normalize_log_path "$first" || true)"
+      [[ -n "$lp" ]] || continue
+      add_log_path "$lp"
+      continue
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*[Tt]ransfer[Ll]og[[:space:]] ]]; then
+      first="$(first_arg_from_directive "$line" || true)"
+      [[ -n "$first" ]] || continue
+      local lp
+      lp="$(normalize_log_path "$first" || true)"
+      [[ -n "$lp" ]] || continue
+      add_log_path "$lp"
+      continue
+    fi
+  done <"$cfg"
+}
+
+# ---------------------------------------------------------------------------
+# write_httpd_ps_out — process list for troubleshooting (pipefail-safe).
+# ---------------------------------------------------------------------------
+write_httpd_ps_out() {
+  local out="$1"
+  {
+    echo "=== ps httpd-related (user pid ppid cpu% mem% elapsed cmd) ==="
+    if ps -eo user:12,pid,ppid,pcpu,pmem,etime,cmd -ww 2>/dev/null | grep -E '[h]ttpd'; then
+      :
+    else
+      echo "(no matching httpd lines)"
+    fi
+    echo ""
+    echo "=== pgrep -af httpd ==="
+    if command -v pgrep >/dev/null 2>&1; then
+      if out_pgrep="$(pgrep -af httpd 2>/dev/null)" && [[ -n "${out_pgrep}" ]]; then
+        printf '%s\n' "${out_pgrep}"
+      else
+        echo "(pgrep: no matches)"
+      fi
+    else
+      echo "(pgrep not available)"
+    fi
+  } >"${out}" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# write_rpm_out — installed httpd/mod_* RPMs and dnf/yum list output.
+# ---------------------------------------------------------------------------
+write_rpm_out() {
+  local out="$1"
+  {
+    echo "=== rpm -qa 'httpd*' 'mod_*' (sorted) ==="
+    rpm -qa 'httpd*' 'mod_*' 2>/dev/null | sort -u
+    echo ""
+    echo "=== package manager: installed httpd* / mod_* ==="
+    if command -v dnf >/dev/null 2>&1; then
+      dnf list installed 'httpd*' 'mod_*' 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum list installed 'httpd*' 'mod_*' 2>&1 || true
+    else
+      echo "(neither dnf nor yum found in PATH)"
+    fi
+  } >"${out}" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# classify_httpd_origin — heuristic: distinguish stock RHEL httpd vs
+# Red Hat JBoss Core Services (JBCS) httpd. JBCS often installs under
+# /opt/rh/jbcs-httpd* and/or ships RPMs with jbcs/jboss in the name.
+# Sets global HTTPD_ORIGIN_CLASS for MANIFEST.
+# ---------------------------------------------------------------------------
+classify_httpd_origin() {
+  local jbcs_rpms="" has_jbcs_path=0 has_jbcs_rpm=0 has_rhel_httpd=0 summary_line=""
+  local httpd_bin="" rpm_from_bin="" qi=""
+
+  jbcs_rpms="$(rpm -qa 2>/dev/null | grep -iE 'jbcs|jbcs-httpd|jboss.*httpd' || true)"
+  [[ -n "${jbcs_rpms}" ]] && has_jbcs_rpm=1
+
+  # JBCS installs commonly live under /opt/rh/jbcs-httpd*; glob detects any such prefix.
+  if compgen -G '/opt/rh/jbcs-httpd*' >/dev/null 2>&1; then
+    has_jbcs_path=1
+  fi
+  # Customer may point ServerRoot at the JBCS layout even if globs differ.
+  if [[ -n "${SERVER_ROOT:-}" && "${SERVER_ROOT}" == /opt/rh/jbcs-httpd* ]]; then
+    has_jbcs_path=1
+  fi
+
+  if command -v httpd >/dev/null 2>&1; then
+    httpd_bin="$(command -v httpd)"
+    rpm_from_bin="$(rpm -qf "${httpd_bin}" 2>/dev/null || true)"
+    if [[ "${rpm_from_bin}" =~ [Jj][Bb][Cc][Ss]|[Jj]boss ]]; then
+      has_jbcs_rpm=1
+    fi
+  fi
+
+  if rpm -q httpd &>/dev/null; then
+    has_rhel_httpd=1
+    qi="$(rpm -qi httpd 2>/dev/null || true)"
+    if echo "${qi}" | grep -qiE 'JBoss Core Services|JBCS|jbcs-httpd'; then
+      has_jbcs_rpm=1
+    fi
+  fi
+
+  if ((has_jbcs_rpm || has_jbcs_path)) && ((has_rhel_httpd)); then
+    HTTPD_ORIGIN_CLASS="MIXED_OR_UNKNOWN"
+    summary_line="JBCS indicators present (jbcs path or RPMs matching jbcs/jboss) AND stock 'httpd' package is installed; verify which instance customers use."
+  elif ((has_jbcs_rpm || has_jbcs_path)); then
+    HTTPD_ORIGIN_CLASS="JBCS"
+    summary_line="JBCS (JBoss Core Services) httpd indicators: jbcs RPMs and/or /opt/rh/jbcs-httpd* layout or jbcs-related httpd binary package."
+  elif ((has_rhel_httpd)); then
+    HTTPD_ORIGIN_CLASS="RHEL_REPOSITORIES"
+    summary_line="Default classification: httpd RPM present without JBCS-specific paths/packages on this host."
+  else
+    HTTPD_ORIGIN_CLASS="UNKNOWN"
+    summary_line="Could not classify: httpd RPM not installed or non-standard layout; see raw evidence in this file."
+  fi
+
+  HTTPD_ORIGIN_SUMMARY="${summary_line}"
+}
+
+# ---------------------------------------------------------------------------
+# write_httpd_origin_out — full evidence + one-line classification for support.
+# Uses HTTPD_ORIGIN_CLASS / HTTPD_ORIGIN_SUMMARY from classify_httpd_origin().
+# ---------------------------------------------------------------------------
+write_httpd_origin_out() {
+  local out="$1"
+  local server_root="$2"
+
+  {
+    echo "=== httpd origin (heuristic) ==="
+    echo "HTTPD_ORIGIN_CLASS=${HTTPD_ORIGIN_CLASS}"
+    echo "summary=${HTTPD_ORIGIN_SUMMARY}"
+    echo ""
+    echo "=== ServerRoot (user-supplied / default) ==="
+    echo "${server_root}"
+    echo ""
+    echo "=== command -v httpd ==="
+    command -v httpd 2>/dev/null || echo "(httpd not in PATH)"
+    echo ""
+    echo "=== rpm -qf \$(command -v httpd) (if any) ==="
+    if command -v httpd >/dev/null 2>&1; then
+      rpm -qf "$(command -v httpd)" 2>/dev/null || echo "(not owned by an RPM)"
+    else
+      echo "(skipped)"
+    fi
+    echo ""
+    echo "=== rpm -qi httpd (if installed) ==="
+    if rpm -q httpd &>/dev/null; then
+      rpm -qi httpd 2>&1 || true
+    else
+      echo "(package httpd not installed)"
+    fi
+    echo ""
+    echo "=== RPMs matching jbcs / jboss httpd (rpm -qa | grep -iE ...) ==="
+    rpm -qa 2>/dev/null | grep -iE 'jbcs|jbcs-httpd|jboss.*httpd' || echo "(none matched)"
+    echo ""
+    echo "=== /opt/rh/jbcs-httpd* (if present) ==="
+    ls -la /opt/rh/jbcs-httpd* 2>/dev/null || echo "(no jbcs-httpd directories under /opt/rh)"
+    echo ""
+    echo "=== dnf repoquery -i httpd (if dnf available) ==="
+    if command -v dnf >/dev/null 2>&1; then
+      dnf repoquery -i httpd 2>&1 || true
+    else
+      echo "(dnf not available)"
+    fi
+  } >"${out}" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# write_permissions_out — ls -lZd for SELinux + mode + owner for every path.
+# ---------------------------------------------------------------------------
+write_permissions_out() {
+  local out="$1"
+  local paths_tmp="$2"
+  : >"${out}"
+  {
+    echo "=== ls -lZd for each path (SELinux context, mode, owner:group); MISSING if absent ==="
+    echo ""
+  } >>"${out}"
+  local p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ -e "$p" ]]; then
+      ls -lZd -- "$p" 2>&1 >>"${out}" || true
+    else
+      printf 'MISSING\t%s\n' "$p" >>"${out}"
+    fi
+  done <"${paths_tmp}"
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+main() {
+  # 1) Interpreter capabilities (no root required).
+  require_bash_version
+
+  # 2) Supported OS only; on failure, full OS report is printed and saved.
+  require_rhel_and_record
+
+  # 3) Elevate to root via existing session or sudo (password prompt if needed).
+  require_root_or_sudo_reexec "$@"
+
+  # --- from here down we assume EUID 0 ---
+
+  read -r -e -p "ServerRoot path [${DEFAULT_SERVER_ROOT}]: " input_root
+  SERVER_ROOT="${input_root:-$DEFAULT_SERVER_ROOT}"
+  SERVER_ROOT="${SERVER_ROOT%/}"
+  [[ -d "$SERVER_ROOT" ]] || die "ServerRoot is not a directory: $SERVER_ROOT"
+
+  local main_conf=""
+  if [[ -f "$SERVER_ROOT/conf/httpd.conf" ]]; then
+    main_conf="$SERVER_ROOT/conf/httpd.conf"
+  else
+    read -r -e -p "Main config not found at ${SERVER_ROOT}/conf/httpd.conf. Enter full path to httpd.conf: " main_conf
+    [[ -n "$main_conf" ]] || die "No main configuration path provided."
+    [[ -f "$main_conf" ]] || die "Main config file not found: $main_conf"
+  fi
+
+  read -r -e -p "Output directory for the archive and pack4me session log [${DEFAULT_OUTPUT_DIR}]: " input_out
+  local out_dir="${input_out:-$DEFAULT_OUTPUT_DIR}"
+  out_dir="${out_dir%/}"
+  [[ -d "$out_dir" ]] || die "Output directory does not exist: $out_dir"
+  [[ -w "$out_dir" ]] || die "Output directory is not writable: $out_dir"
+
+  local ts host_part
+  ts="$(date +%Y%m%d-%H%M%S)"
+  host_part="$(hostname 2>/dev/null || echo unknown)"
+  init_script_log "${out_dir}/pack4me-${host_part}-${ts}.log"
+
+  slog "pack4me — RHEL httpd support bundle (httpd configs, logs, diagnostics)"
+  slog "Detected: ${RHEL_PRETTY_NAME} (VERSION_ID=${RHEL_VERSION_ID})"
+  slog "Shell: ${BASH_VERSION}"
+  slog "Running as: $(id -un) (euid=$(id -u))"
+  slog "--------------------------------------"
+  slog "User ServerRoot (after default): ${SERVER_ROOT}"
+  slog "Main config: ${main_conf}"
+  slog "Output directory: ${out_dir}"
+
+  collector_seen_configs="$(mktemp)"
+  collector_log_paths="$(mktemp)"
+  manifest="$(mktemp)"
+  tmp_list="$(mktemp)"
+  paths_for_perms="$(mktemp)"
+  trap 'rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
+
+  local queue=()
+  queue+=("$main_conf")
+
+  local idx=0
+  while ((idx < ${#queue[@]})); do
+    local current="${queue[idx]}"
+    ((idx++)) || true
+    process_config_file "$current"
+  done
+
+  # Classify httpd provenance (RHEL RPM vs JBCS) for MANIFEST and httpd-origin.out.
+  classify_httpd_origin
+
+  {
+    echo "pack4me_version=3"
+    echo "timestamp=${ts}"
+    echo "rhel_version_id=${RHEL_VERSION_ID}"
+    echo "rhel_pretty_name=${RHEL_PRETTY_NAME}"
+    echo "bash_version=${BASH_VERSION}"
+    echo "httpd_origin_class=${HTTPD_ORIGIN_CLASS}"
+    echo "httpd_origin_summary=${HTTPD_ORIGIN_SUMMARY}"
+    echo "server_root=${SERVER_ROOT}"
+    echo "main_config=${main_conf}"
+    echo "pack4me_session_log=${SCRIPT_LOG}"
+    echo ""
+    echo "=== configuration files ==="
+    sort -u "$collector_seen_configs"
+    echo ""
+    echo "=== log paths referenced (file targets only) ==="
+    sort -u "$collector_log_paths"
+  } >"$manifest"
+
+  : >"$tmp_list"
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if [[ -f "$f" && -r "$f" ]]; then
+      printf '%s\n' "$f" >>"$tmp_list"
+    else
+      slog_err "Warning: skipping unreadable or missing config: $f"
+    fi
+  done < <(sort -u "$collector_seen_configs")
+
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if [[ -f "$f" && -r "$f" ]]; then
+      printf '%s\n' "$f" >>"$tmp_list"
+    else
+      slog_err "Note: log not present or not readable (skipped): $f"
+    fi
+  done < <(sort -u "$collector_log_paths")
+
+  sort -u "$tmp_list" -o "$tmp_list"
+
+  {
+    sort -u "$collector_seen_configs"
+    sort -u "$collector_log_paths"
+  } | sort -u >"$paths_for_perms"
+
+  local archive_name archive_path
+  archive_name="pack4me-${host_part}-${ts}.tar.gz"
+  archive_path="${out_dir}/${archive_name}"
+
+  local staging
+  staging="$(mktemp -d)"
+  trap 'rm -rf "${staging}"; rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
+
+  mkdir -p "${staging}/bundle"
+
+  slog "Writing diagnostics: httpd.ps.out, rpm.out, permissions.out, httpd-origin.out"
+  write_httpd_origin_out "${staging}/bundle/httpd-origin.out" "${SERVER_ROOT}"
+  write_httpd_ps_out "${staging}/bundle/httpd.ps.out"
+  write_rpm_out "${staging}/bundle/rpm.out"
+  write_permissions_out "${staging}/bundle/permissions.out" "$paths_for_perms"
+
+  cp "$manifest" "${staging}/bundle/MANIFEST.txt"
+
+  slog ""
+  slog "Creating archive: $archive_path"
+
+  local dest_file dest_dir
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    dest_file="${staging}/bundle/files/${f#/}"
+    dest_dir="$(dirname "$dest_file")"
+    mkdir -p "$dest_dir"
+    cp -p "$f" "$dest_file"
+  done <"$tmp_list"
+
+  slog "Snapshotting session log into bundle, then creating: $archive_path"
+  cp "${SCRIPT_LOG}" "${staging}/bundle/pack4me.log"
+  tar czf "$archive_path" -C "$staging" bundle
+
+  rm -rf "$staging"
+  trap 'rm -f "${collector_seen_configs}" "${collector_log_paths}" "${manifest}" "${tmp_list}" "${paths_for_perms}"' EXIT
+
+  slog "Done. Archive created."
+  slog "Archive: $archive_path"
+  slog "Full session log on this system (lines after tar also appear here only): $SCRIPT_LOG"
+  slog "Send the archive and, if needed, the latest session log file to support."
+  slog "Archive contents: MANIFEST.txt, pack4me.log, httpd.ps.out, rpm.out, permissions.out, httpd-origin.out, files/"
+}
+
+main "$@"

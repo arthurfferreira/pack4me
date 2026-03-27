@@ -1,0 +1,12 @@
+{
+  "folders": [
+    {
+      "name": "pack4me",
+      "path": "."
+    }
+  ],
+  "settings": {
+    "files.eol": "\n",
+    "files.insertFinalNewline": true
+  }
+}
